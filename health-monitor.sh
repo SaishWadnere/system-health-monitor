@@ -47,3 +47,71 @@ check(){
         log INFO "$name is fine at ${value}%"
     fi
 }
+
+
+collect() {
+    # Get disk usage of the root partition and remove the % sign.
+    DISK=$(df -h / | awk 'NR==2 {gsub(/%/, "", $5); print $5}')
+
+    local load
+    local cores
+
+    if [ "$(uname -s)" = "Darwin" ]; then
+        # macOS reports memory in pages, so calculate usage from vm_stat.
+        MEM=$(vm_stat | awk '
+            /page size of/ {ps=$8}
+            /Pages free/ {free=$3}
+            /Pages active/ {active=$3}
+            /Pages inactive/ {inactive=$3}
+            /Pages speculative/ {spec=$3}
+            /Pages wired down/ {wired=$4}
+            END {
+                gsub(/\./,"",free); gsub(/\./,"",active);
+                gsub(/\./,"",inactive); gsub(/\./,"",spec);
+                gsub(/\./,"",wired);
+                used=active+wired
+                total=free+active+inactive+spec+wired
+                if (total>0) printf "%.0f", used/total*100
+                else print 0
+            }')
+
+        # Get the 1-minute load average and number of CPU cores.
+        load=$(sysctl -n vm.loadavg | awk '{print $2}')
+        cores=$(sysctl -n hw.ncpu)
+    else
+        # Linux provides memory usage directly through the free command.
+        MEM=$(free | awk '/Mem/ {printf "%.0f", $3/$2*100}')
+
+        load=$(awk '{print $1}' /proc/loadavg)
+        cores=$(nproc)
+    fi
+
+    # Normalize system load against the available CPU cores.
+    CPU=$(awk -v l="$load" -v c="$cores" 'BEGIN {printf "%.0f" , (l/c)*100}')
+}
+
+prune_logs() {
+    local dir ; dir=$(dirname "$LOGFILE")
+
+    # Remove old log files from the log directory.
+    find "$dir" -maxdepth 1 -name '*.log' -mtime +"$RETAIN_DAYS" -delete 2>/dev/null || true
+
+    log INFO "pruned logs older than ${RETAIN_DAYS} days in $dir"
+}
+
+main() {
+    log INFO "HEALTH CHECK STARTED"
+
+    # Collect the latest system metrics before checking thresholds.
+    collect
+
+    check CPU "$CPU" "$CPU_MAX"
+    check DISK "$DISK" "$DISK_MAX"
+    check MEM "$MEM" "$MEM_MAX"
+
+    prune_logs
+
+    log INFO "HEALTH CHECK COMPLETED"
+}
+
+main "$@"
